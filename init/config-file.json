@@ -1,0 +1,70 @@
+{
+    "xapp_name": "handover-xapp",
+    "version": "1.0.0",
+    "containers": [
+        {
+            "name": "handover-xapp",
+            "image": {
+                "registry": "localhost",
+                "name": "handover-xapp",
+                "tag": "1.0.0"
+            }
+        }
+    ],
+    "messaging": {
+        "ports": [
+            {
+                "name": "rmr-data",
+                "container": "handover-xapp",
+                "port": 4560,
+                "rxMessages": [
+                    "A1_POLICY_REQ",
+                    "RIC_CONTROL_ACK",
+                    "RIC_CONTROL_FAILURE",
+                    "RIC_INDICATION"
+                ],
+                "txMessages": [
+                    "RIC_CONTROL_REQ",
+                    "A1_POLICY_RESP"
+                ],
+                "policies": [
+                    20100
+                ],
+                "description": "rmr receive data port for handover-xapp"
+            },
+            {
+                "name": "rmr-route",
+                "container": "handover-xapp",
+                "port": 4561,
+                "description": "rmr route port for handover-xapp"
+            },
+            {
+                "name": "http",
+                "container": "handover-xapp",
+                "port": 8090,
+                "description": "http port for subscription responses and health"
+            }
+        ]
+    },
+    "rmr": {
+        "protPort": "tcp:4560",
+        "maxSize": 2072,
+        "numWorkers": 1,
+        "txMessages": [
+            "RIC_CONTROL_REQ",
+            "A1_POLICY_RESP"
+        ],
+        "rxMessages": [
+            "A1_POLICY_REQ",
+            "RIC_CONTROL_ACK",
+            "RIC_CONTROL_FAILURE",
+            "RIC_INDICATION"
+        ],
+        "policies": [
+            20100
+        ]
+    },
+    "controls": {
+        "policy_type_id": 20100
+    }
+}
