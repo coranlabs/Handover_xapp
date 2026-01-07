@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "#/controls",
+  "type": "object",
+  "title": "Controls Section Schema",
+  "required": ["policy_type_id"],
+  "properties": {
+    "policy_type_id": {
+      "$id": "#/properties/controls/items/properties/policy_type_id",
+      "type": "integer",
+      "title": "A1 policy type id this xApp handles",
+      "default": 20100
+    }
+  }
+}
