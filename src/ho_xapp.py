@@ -15,13 +15,17 @@
 
 """Turns an A1 policy into an inter-gNB Xn handover over E2SM-RC. See README.md."""
 
+import argparse
 import os
+import signal
 import sys
 import time
 
 from lib.xapp_core import XappCore
 
 A1_POLICY_REQ = 20010
+
+DEFAULT_POLICY_TYPE_ID = 20100
 
 
 class HandoverXapp(XappCore):
@@ -32,3 +36,21 @@ class HandoverXapp(XappCore):
 
     def a1_policy_handler(self, summary, payload, sbuf):
         print("[A1] policy received")
+
+    @XappCore.launch_main
+    def start(self):
+        print("Handover xApp running: waiting for A1 policy (type {}) ...".format(self.policy_type_id))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default=os.getenv("CONFIG_FILE", ""))
+    parser.add_argument("--http_server_port", type=int, default=8090)
+    parser.add_argument("--rmr_port", type=int, default=4560)
+    parser.add_argument("--policy_type_id", type=int, default=int(os.getenv("POLICY_TYPE_ID", DEFAULT_POLICY_TYPE_ID)))
+    args = parser.parse_args()
+
+    xapp = HandoverXapp(args.config, args.http_server_port, args.rmr_port, args.policy_type_id)
+    signal.signal(signal.SIGTERM, xapp.on_signal)
+    signal.signal(signal.SIGINT, xapp.on_signal)
+    xapp.start()
