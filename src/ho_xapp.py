@@ -40,6 +40,8 @@ class HandoverXapp(XappCore):
     @XappCore.launch_main
     def start(self):
         print("Handover xApp running: waiting for A1 policy (type {}) ...".format(self.policy_type_id))
+        while self.is_active:
+            time.sleep(1)
 
 
 if __name__ == "__main__":
