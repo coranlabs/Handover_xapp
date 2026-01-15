@@ -16,6 +16,7 @@
 """Turns an A1 policy into an inter-gNB Xn handover over E2SM-RC. See README.md."""
 
 import argparse
+import json
 import os
 import signal
 import sys
@@ -35,7 +36,16 @@ class HandoverXapp(XappCore):
         self.rmr_hooks[A1_POLICY_REQ] = self.a1_policy_handler
 
     def a1_policy_handler(self, summary, payload, sbuf):
-        print("[A1] policy received")
+        req = json.loads(payload)
+        operation = req.get("operation")
+        policy_instance_id = req.get("policy_instance_id")
+        policy_type_id = int(req.get("policy_type_id", -1))
+
+        print("[A1] {} policy_type={} instance={}".format(operation, policy_type_id, policy_instance_id))
+
+        if policy_type_id != self.policy_type_id:
+            print("[A1] ignoring policy type {} (mine is {})".format(policy_type_id, self.policy_type_id))
+            return
 
     @XappCore.launch_main
     def start(self):
