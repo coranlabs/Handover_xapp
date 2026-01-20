@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 
 from lib.xapp_core import XappCore
@@ -75,6 +76,12 @@ class HandoverXapp(XappCore):
                                   reason="malformed policy payload: {}: {}".format(type(e).__name__, e))
             return
 
+        worker = threading.Thread(
+            target=self.run_policy, args=(policy_type_id, policy_instance_id, p), daemon=True)
+        worker.start()
+
+    def run_policy(self, policy_type_id, policy_instance_id, p):
+        self.execute_handover(p)
         self.send_a1_response(policy_type_id, policy_instance_id, "OK")
 
     def send_a1_response(self, policy_type_id, policy_instance_id, status, reason=None):
@@ -88,6 +95,31 @@ class HandoverXapp(XappCore):
             resp["reason"] = reason
         self.push_rmr("", json.dumps(resp).encode(), A1_POLICY_RESP)
         print("[A1] responded {} for instance {}".format(status, policy_instance_id))
+
+    def execute_handover(self, p):
+        for field in ("amf_ue_ngap_id", "target_nr_cell_id", "plmn"):
+            if field not in p:
+                raise ValueError("policy payload missing required field '{}'".format(field))
+
+        amf_ue_ngap_id = int(p["amf_ue_ngap_id"])
+        gnb_cu_ue_f1ap_id = int(p.get("gnb_cu_ue_f1ap_id", amf_ue_ngap_id))
+        plmn = str(p["plmn"])
+        target = p["target_nr_cell_id"]
+        target_nr_cell_id = int(target, 16) if isinstance(target, str) else int(target)
+
+        e2_node_id = p["e2_node_id"]
+
+
+        print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
+            e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
+        if not self.handover_ctrl.order_ue_handover(
+                e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id):
+            raise RuntimeError(
+                "RIC Control Request to {} was not routed by RMR. The node is CONNECTED in the E2 "
+                "Manager, so this is a routing fault, not a dead node - check that a route for "
+                "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
+        control = "sent, not awaited"
+
 
     @XappCore.launch_main
     def start(self):
