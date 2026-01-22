@@ -23,12 +23,15 @@ import sys
 import threading
 import time
 
+import requests
+
 from lib.xapp_core import XappCore
 
 A1_POLICY_REQ = 20010
 A1_POLICY_RESP = 20011
 
 DEFAULT_POLICY_TYPE_ID = 20100
+E2MGR_URI = os.getenv("E2MGR_URI", "http://service-ricplt-e2mgr-http.ricplt:3800")
 
 
 class HandoverXapp(XappCore):
@@ -107,7 +110,7 @@ class HandoverXapp(XappCore):
         target = p["target_nr_cell_id"]
         target_nr_cell_id = int(target, 16) if isinstance(target, str) else int(target)
 
-        e2_node_id = p["e2_node_id"]
+        e2_node_id = p.get("e2_node_id") or self.resolve_source_gnb()
 
 
         print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
@@ -120,6 +123,26 @@ class HandoverXapp(XappCore):
                 "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
         control = "sent, not awaited"
 
+
+    def resolve_source_gnb(self):
+        r = requests.get("{}/v1/nodeb/states".format(E2MGR_URI), timeout=5)
+        r.raise_for_status()
+        nodebs = r.json()
+        connected = [n["inventoryName"] for n in nodebs
+                     if n.get("connectionStatus", "").upper() == "CONNECTED"]
+        if not connected:
+            states = ", ".join("{}={}".format(n.get("inventoryName"), n.get("connectionStatus"))
+                               for n in nodebs) or "none registered"
+            raise RuntimeError(
+                "no CONNECTED E2 node to send the handover to. E2 Manager reports: {}. "
+                "Start the source gNB, or set e2_node_id in the policy".format(states))
+        if len(connected) > 1:
+            raise RuntimeError(
+                "multiple CONNECTED E2 nodes {} - policy must set e2_node_id to the source "
+                "gNB".format(sorted(connected)))
+        node_id = connected[0]
+        print("[E2] single connected E2 node, using as source gNB: {}".format(node_id))
+        return node_id
 
     @XappCore.launch_main
     def start(self):
