@@ -32,6 +32,8 @@ A1_POLICY_RESP = 20011
 
 DEFAULT_POLICY_TYPE_ID = 20100
 E2MGR_URI = os.getenv("E2MGR_URI", "http://service-ricplt-e2mgr-http.ricplt:3800")
+E2SM_RC_OID = "1.3.6.1.4.1.53148.1.1.2.3"
+RAN_FUNC_ID_OVERRIDE = os.getenv("RAN_FUNC_ID")
 
 
 class HandoverXapp(XappCore):
@@ -112,6 +114,7 @@ class HandoverXapp(XappCore):
 
         e2_node_id = p.get("e2_node_id") or self.resolve_source_gnb()
 
+        self.handover_ctrl.bind_function_id(self.resolve_ran_function_id(e2_node_id))
 
         print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
             e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
@@ -123,6 +126,41 @@ class HandoverXapp(XappCore):
                 "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
         control = "sent, not awaited"
 
+
+    def resolve_ran_function_id(self, e2_node_id):
+        oid, label = E2SM_RC_OID, "E2SM-RC"
+        if RAN_FUNC_ID_OVERRIDE:
+            fid = int(RAN_FUNC_ID_OVERRIDE)
+            print("[E2] RAN function id {} forced by RAN_FUNC_ID env".format(fid))
+            return fid
+
+        r = requests.get("{}/v1/nodeb/{}".format(E2MGR_URI, e2_node_id), timeout=5)
+        r.raise_for_status()
+        node = r.json()
+
+        funcs = []
+        for key in ("gnb", "enb", "ng_eNB", "en_gNB"):
+            funcs = (node.get(key) or {}).get("ranFunctions") or funcs
+            if funcs:
+                break
+
+        advertised = []
+        for f in funcs:
+            fid = f.get("ranFunctionId")
+            definition = f.get("ranFunctionDefinition", "")
+            try:
+                raw = bytes.fromhex(definition)
+            except (ValueError, TypeError):
+                raw = definition.encode() if isinstance(definition, str) else b""
+            advertised.append(fid)
+            if oid.encode() in raw:
+                print("[E2] discovered {} (OID {}) as RAN function id {} on {}".format(
+                    label, oid, fid, e2_node_id))
+                return int(fid)
+
+        raise RuntimeError(
+            "{} (OID {}) not advertised by {} - RAN functions seen: {}".format(
+                label, oid, e2_node_id, advertised))
 
     def resolve_source_gnb(self):
         r = requests.get("{}/v1/nodeb/states".format(E2MGR_URI), timeout=5)
