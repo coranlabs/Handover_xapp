@@ -86,8 +86,12 @@ class HandoverXapp(XappCore):
         worker.start()
 
     def run_policy(self, policy_type_id, policy_instance_id, p):
-        self.execute_handover(p)
-        self.send_a1_response(policy_type_id, policy_instance_id, "OK")
+        try:
+            self.execute_handover(p)
+            self.send_a1_response(policy_type_id, policy_instance_id, "OK")
+        except Exception as e:
+            print("[A1] handover failed: {}".format(e))
+            self.send_a1_response(policy_type_id, policy_instance_id, "ERROR", reason=str(e))
 
     def send_a1_response(self, policy_type_id, policy_instance_id, status, reason=None):
         resp = {
