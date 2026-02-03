@@ -131,6 +131,18 @@ class HandoverXapp(XappCore):
         control = "sent, not awaited"
 
 
+    def connected_e2_nodes(self):
+        return self.e2_nodes()[1]
+
+    def e2_nodes(self):
+        r = requests.get("{}/v1/nodeb/states".format(E2MGR_URI), timeout=5)
+        r.raise_for_status()
+        nodes = r.json()
+        known = {n["inventoryName"] for n in nodes}
+        connected = [n["inventoryName"] for n in nodes
+                     if n.get("connectionStatus", "").upper() == "CONNECTED"]
+        return known, connected
+
     def resolve_ran_function_id(self, e2_node_id):
         oid, label = E2SM_RC_OID, "E2SM-RC"
         if RAN_FUNC_ID_OVERRIDE:
