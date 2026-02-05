@@ -33,7 +33,14 @@ A1_POLICY_RESP = 20011
 DEFAULT_POLICY_TYPE_ID = 20100
 E2MGR_URI = os.getenv("E2MGR_URI", "http://service-ricplt-e2mgr-http.ricplt:3800")
 E2SM_RC_OID = "1.3.6.1.4.1.53148.1.1.2.3"
+E2SM_KPM_OID = "1.3.6.1.4.1.53148.1.2.2.2"
 RAN_FUNC_ID_OVERRIDE = os.getenv("RAN_FUNC_ID")
+
+KPM_SUBSCRIBE = os.getenv("KPM_SUBSCRIBE", "false").lower() == "true"
+KPM_REPORT_PERIOD_MS = int(os.getenv("KPM_REPORT_PERIOD_MS", "10000"))
+KPM_GRANULARITY_MS = int(os.getenv("KPM_GRANULARITY_MS", "10000"))
+KPM_METRICS = [m for m in os.getenv(
+    "KPM_METRICS", "RRC.ConnMean,RRC.ConnMax,RRC.ConnEstabAtt").split(",") if m]
 
 
 class HandoverXapp(XappCore):
@@ -42,6 +49,11 @@ class HandoverXapp(XappCore):
         self.policy_type_id = policy_type_id
         self.handler_id = os.getenv("HOSTNAME", "handover-xapp")
         self.rmr_hooks[A1_POLICY_REQ] = self.a1_policy_handler
+        self.kpm_subscribed = set()
+        self.cell_metrics = {}
+        self.subscription_state = {}
+        self.metrics_lock = threading.Lock()
+        self.waiting_for_nodes = None
 
     def a1_policy_handler(self, summary, payload, sbuf):
         policy_type_id = self.policy_type_id
@@ -131,6 +143,57 @@ class HandoverXapp(XappCore):
         control = "sent, not awaited"
 
 
+    def try_kpm_subscribe(self):
+        if not KPM_SUBSCRIBE:
+            print("[KPM] subscription disabled (set KPM_SUBSCRIBE=true to enable)")
+            return
+
+        try:
+            nodes = self.connected_e2_nodes()
+        except Exception as e:
+            print("[KPM] cannot reach E2 Manager: {}".format(e))
+            return
+
+        current = set(nodes)
+        dropped = self.kpm_subscribed - current
+        if dropped:
+            print("[KPM] nodes no longer connected, clearing subscription state: {}".format(sorted(dropped)))
+            self.kpm_subscribed -= dropped
+            with self.metrics_lock:
+                for node_id in dropped:
+                    self.cell_metrics.pop(node_id, None)
+                    self.subscription_state.pop(node_id, None)
+
+        if not current:
+            if self.waiting_for_nodes is not True:
+                print("[KPM] no CONNECTED E2 node yet - will retry every 30s until one appears")
+                self.waiting_for_nodes = True
+            return
+        self.waiting_for_nodes = False
+
+        for node_id in sorted(current):
+            if node_id in self.kpm_subscribed:
+                continue
+            try:
+                func_id = self.resolve_ran_function_id(node_id, E2SM_KPM_OID, "E2SM-KPM")
+                self.load_monitor.bind_function_id(func_id)
+                print("[KPM] subscribing to {} func={} period={}ms metrics={}".format(
+                    node_id, func_id, KPM_REPORT_PERIOD_MS, KPM_METRICS))
+                self.load_monitor.start_cell_report(
+                    node_id, KPM_REPORT_PERIOD_MS, KPM_METRICS, KPM_GRANULARITY_MS,
+                    lambda *args: None)
+                self.kpm_subscribed.add(node_id)
+                with self.metrics_lock:
+                    self.subscription_state[node_id] = {
+                        "ran_function_id": func_id,
+                        "report_period_ms": KPM_REPORT_PERIOD_MS,
+                        "metrics": KPM_METRICS,
+                        "subscribed_at": time.time(),
+                    }
+                print("[KPM] subscribe call returned for {}".format(node_id))
+            except Exception as e:
+                print("[KPM] subscribe FAILED for {}: {}: {}".format(node_id, type(e).__name__, e))
+
     def connected_e2_nodes(self):
         return self.e2_nodes()[1]
 
@@ -143,9 +206,8 @@ class HandoverXapp(XappCore):
                      if n.get("connectionStatus", "").upper() == "CONNECTED"]
         return known, connected
 
-    def resolve_ran_function_id(self, e2_node_id):
-        oid, label = E2SM_RC_OID, "E2SM-RC"
-        if RAN_FUNC_ID_OVERRIDE:
+    def resolve_ran_function_id(self, e2_node_id, oid=E2SM_RC_OID, label="E2SM-RC"):
+        if RAN_FUNC_ID_OVERRIDE and oid == E2SM_RC_OID:
             fid = int(RAN_FUNC_ID_OVERRIDE)
             print("[E2] RAN function id {} forced by RAN_FUNC_ID env".format(fid))
             return fid
@@ -201,7 +263,14 @@ class HandoverXapp(XappCore):
     @XappCore.launch_main
     def start(self):
         print("Handover xApp running: waiting for A1 policy (type {}) ...".format(self.policy_type_id))
+        ticks = 0
         while self.is_active:
+            if KPM_SUBSCRIBE and ticks % 30 == 0:
+                try:
+                    self.try_kpm_subscribe()
+                except Exception as e:
+                    print("[KPM] subscription poll failed: {}: {}".format(type(e).__name__, e))
+            ticks += 1
             time.sleep(1)
 
 
