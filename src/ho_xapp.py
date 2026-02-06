@@ -49,6 +49,7 @@ class HandoverXapp(XappCore):
         self.policy_type_id = policy_type_id
         self.handler_id = os.getenv("HOSTNAME", "handover-xapp")
         self.rmr_hooks[A1_POLICY_REQ] = self.a1_policy_handler
+        self.indication_count = 0
         self.kpm_subscribed = set()
         self.cell_metrics = {}
         self.subscription_state = {}
@@ -143,6 +144,17 @@ class HandoverXapp(XappCore):
         control = "sent, not awaited"
 
 
+    def kpm_indication_handler(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
+        self.indication_count += 1
+        with self.metrics_lock:
+            entry = self.cell_metrics.setdefault(e2_agent_id, {})
+            entry["updated_at"] = time.time()
+            entry["subscription_id"] = subscription_id
+            entry["indication_count"] = entry.get("indication_count", 0) + 1
+
+        print("[KPM] indication #{} from {} sub={}".format(
+            self.indication_count, e2_agent_id, subscription_id))
+
     def try_kpm_subscribe(self):
         if not KPM_SUBSCRIBE:
             print("[KPM] subscription disabled (set KPM_SUBSCRIBE=true to enable)")
@@ -181,7 +193,7 @@ class HandoverXapp(XappCore):
                     node_id, func_id, KPM_REPORT_PERIOD_MS, KPM_METRICS))
                 self.load_monitor.start_cell_report(
                     node_id, KPM_REPORT_PERIOD_MS, KPM_METRICS, KPM_GRANULARITY_MS,
-                    lambda *args: None)
+                    self.kpm_indication_handler)
                 self.kpm_subscribed.add(node_id)
                 with self.metrics_lock:
                     self.subscription_state[node_id] = {
