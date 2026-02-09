@@ -146,14 +146,47 @@ class HandoverXapp(XappCore):
 
     def kpm_indication_handler(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
         self.indication_count += 1
+        try:
+            metrics, granularity = self.parse_kpm_indication(indication_msg)
+        except Exception as e:
+            print("[KPM] indication #{} from {} - decode failed: {}: {}".format(
+                self.indication_count, e2_agent_id, type(e).__name__, e))
+            return
+
         with self.metrics_lock:
             entry = self.cell_metrics.setdefault(e2_agent_id, {})
+            entry["metrics"] = metrics
+            entry["granularity_ms"] = granularity
             entry["updated_at"] = time.time()
             entry["subscription_id"] = subscription_id
             entry["indication_count"] = entry.get("indication_count", 0) + 1
 
-        print("[KPM] indication #{} from {} sub={}".format(
-            self.indication_count, e2_agent_id, subscription_id))
+        print("[KPM] indication #{} from {} sub={} {}".format(
+            self.indication_count, e2_agent_id, subscription_id,
+            " ".join("{}={}".format(k, v) for k, v in sorted(metrics.items())) or "(no metrics)"))
+
+    def parse_kpm_indication(self, indication_msg):
+        if not isinstance(indication_msg, dict):
+            raise ValueError("unexpected indication type {}".format(type(indication_msg).__name__))
+
+        fmt = indication_msg.get("indicationMessage-formats")
+        body = fmt[1] if isinstance(fmt, (tuple, list)) and len(fmt) > 1 else {}
+
+        names = []
+        for info in body.get("measInfoList") or []:
+            mt = info.get("measType")
+            names.append(mt[1] if isinstance(mt, (tuple, list)) and len(mt) > 1 else str(mt))
+
+        values = []
+        for data_item in body.get("measData") or []:
+            for rec in data_item.get("measRecord") or []:
+                values.append(rec[1] if isinstance(rec, (tuple, list)) and len(rec) > 1 else rec)
+
+        metrics = {}
+        for i, name in enumerate(names):
+            metrics[name] = values[i] if i < len(values) else None
+
+        return metrics, body.get("granulPeriod")
 
     def try_kpm_subscribe(self):
         if not KPM_SUBSCRIBE:
