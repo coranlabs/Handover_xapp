@@ -25,6 +25,8 @@ import time
 
 import requests
 
+import ricxappframe.xapp_rest as ricrest
+
 from lib.xapp_core import XappCore
 
 A1_POLICY_REQ = 20010
@@ -55,6 +57,7 @@ class HandoverXapp(XappCore):
         self.subscription_state = {}
         self.metrics_lock = threading.Lock()
         self.waiting_for_nodes = None
+        self.register_http_endpoints()
 
     def a1_policy_handler(self, summary, payload, sbuf):
         policy_type_id = self.policy_type_id
@@ -187,6 +190,14 @@ class HandoverXapp(XappCore):
             metrics[name] = values[i] if i < len(values) else None
 
         return metrics, body.get("granulPeriod")
+
+    def register_http_endpoints(self):
+        h = self.rest_server.handler
+
+    def _json_response(self, obj):
+        resp = ricrest.initResponse()
+        resp["payload"] = json.dumps(obj, indent=2, default=str)
+        return resp
 
     def try_kpm_subscribe(self):
         if not KPM_SUBSCRIBE:
