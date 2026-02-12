@@ -193,11 +193,26 @@ class HandoverXapp(XappCore):
 
     def register_http_endpoints(self):
         h = self.rest_server.handler
+        h.add_handler(h, "GET", "cells", "/ric/v1/cells", self.http_cells)
 
     def _json_response(self, obj):
         resp = ricrest.initResponse()
         resp["payload"] = json.dumps(obj, indent=2, default=str)
         return resp
+
+    def http_cells(self, name, path, data, ctype):
+        now = time.time()
+        with self.metrics_lock:
+            out = []
+            for node_id, e in self.cell_metrics.items():
+                out.append({
+                    "e2_node_id": node_id,
+                    "metrics": e.get("metrics", {}),
+                    "granularity_ms": e.get("granularity_ms"),
+                    "indication_count": e.get("indication_count", 0),
+                    "age_seconds": round(now - e["updated_at"], 1) if e.get("updated_at") else None,
+                })
+        return self._json_response(out)
 
     def try_kpm_subscribe(self):
         if not KPM_SUBSCRIBE:
