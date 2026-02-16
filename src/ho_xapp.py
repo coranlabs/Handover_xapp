@@ -195,6 +195,7 @@ class HandoverXapp(XappCore):
         h = self.rest_server.handler
         h.add_handler(h, "GET", "cells", "/ric/v1/cells", self.http_cells)
         h.add_handler(h, "GET", "subscriptions", "/ric/v1/subscriptions", self.http_subscriptions)
+        h.add_handler(h, "GET", "xapphealth", "/ric/v1/xapp/health", self.http_health)
 
     def _json_response(self, obj):
         resp = ricrest.initResponse()
@@ -223,6 +224,20 @@ class HandoverXapp(XappCore):
             "subscriptions": state,
             "total_indications": self.indication_count,
             "kpm_enabled": KPM_SUBSCRIBE,
+        })
+
+    def http_health(self, name, path, data, ctype):
+        now = time.time()
+        with self.metrics_lock:
+            fresh = [n for n, e in self.cell_metrics.items()
+                     if e.get("updated_at") and now - e["updated_at"] < 3 * (KPM_REPORT_PERIOD_MS / 1000.0)]
+        return self._json_response({
+            "status": "healthy",
+            "policy_type_id": self.policy_type_id,
+            "kpm_enabled": KPM_SUBSCRIBE,
+            "subscribed_nodes": sorted(self.kpm_subscribed),
+            "nodes_reporting": fresh,
+            "total_indications": self.indication_count,
         })
 
     def try_kpm_subscribe(self):
