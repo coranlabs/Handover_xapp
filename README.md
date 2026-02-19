@@ -64,3 +64,11 @@ curl -X PUT "$A1/policytypes/20100/policies/ho-1" -H 'Content-Type: application/
   "plmn": "00101"
 }'
 ```
+
+## HTTP endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /ric/v1/cells` | Latest measurements per E2 node, from E2SM-KPM indications |
+| `GET /ric/v1/subscriptions` | Subscription state per node |
+| `GET /ric/v1/xapp/health` | Liveness, subscription and indication counters |
