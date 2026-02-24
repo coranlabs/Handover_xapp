@@ -43,6 +43,7 @@ KPM_REPORT_PERIOD_MS = int(os.getenv("KPM_REPORT_PERIOD_MS", "10000"))
 KPM_GRANULARITY_MS = int(os.getenv("KPM_GRANULARITY_MS", "10000"))
 KPM_METRICS = [m for m in os.getenv(
     "KPM_METRICS", "RRC.ConnMean,RRC.ConnMax,RRC.ConnEstabAtt").split(",") if m]
+PREFLIGHT = os.getenv("PREFLIGHT", "true").lower() == "true"
 
 
 class HandoverXapp(XappCore):
@@ -134,6 +135,7 @@ class HandoverXapp(XappCore):
 
         e2_node_id = p.get("e2_node_id") or self.resolve_source_gnb()
 
+        self.preflight(e2_node_id)
         self.handover_ctrl.bind_function_id(self.resolve_ran_function_id(e2_node_id))
 
         print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
@@ -146,6 +148,22 @@ class HandoverXapp(XappCore):
                 "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
         control = "sent, not awaited"
 
+
+    def preflight(self, e2_node_id):
+        if not PREFLIGHT:
+            return
+
+        try:
+            known, connected = self.e2_nodes()
+        except Exception as e:
+            raise RuntimeError(
+                "pre-flight: cannot reach the E2 Manager at {} ({}: {}) - the RIC platform itself "
+                "may be unhealthy".format(E2MGR_URI, type(e).__name__, e))
+
+        if e2_node_id not in connected:
+            raise RuntimeError(
+                "pre-flight: source gNB '{}' is known to the RIC but not CONNECTED. Connected "
+                "nodes: {}. Start the gNB".format(e2_node_id, connected or "none"))
 
     def kpm_indication_handler(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
         self.indication_count += 1
