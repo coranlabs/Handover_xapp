@@ -44,6 +44,7 @@ KPM_GRANULARITY_MS = int(os.getenv("KPM_GRANULARITY_MS", "10000"))
 KPM_METRICS = [m for m in os.getenv(
     "KPM_METRICS", "RRC.ConnMean,RRC.ConnMax,RRC.ConnEstabAtt").split(",") if m]
 PREFLIGHT = os.getenv("PREFLIGHT", "true").lower() == "true"
+PREFLIGHT_MAX_AGE_S = float(os.getenv("PREFLIGHT_MAX_AGE_S", "0")) or (3 * KPM_REPORT_PERIOD_MS / 1000.0)
 
 
 class HandoverXapp(XappCore):
@@ -104,13 +105,13 @@ class HandoverXapp(XappCore):
 
     def run_policy(self, policy_type_id, policy_instance_id, p):
         try:
-            self.execute_handover(p)
-            self.send_a1_response(policy_type_id, policy_instance_id, "OK")
+            evidence = self.execute_handover(p)
+            self.send_a1_response(policy_type_id, policy_instance_id, "OK", ran=evidence)
         except Exception as e:
             print("[A1] handover failed: {}".format(e))
             self.send_a1_response(policy_type_id, policy_instance_id, "ERROR", reason=str(e))
 
-    def send_a1_response(self, policy_type_id, policy_instance_id, status, reason=None):
+    def send_a1_response(self, policy_type_id, policy_instance_id, status, reason=None, ran=None):
         resp = {
             "policy_type_id": policy_type_id,
             "policy_instance_id": policy_instance_id,
@@ -119,6 +120,8 @@ class HandoverXapp(XappCore):
         }
         if reason:
             resp["reason"] = reason
+        if ran:
+            resp["ran"] = ran
         self.push_rmr("", json.dumps(resp).encode(), A1_POLICY_RESP)
         print("[A1] responded {} for instance {}".format(status, policy_instance_id))
 
@@ -148,6 +151,9 @@ class HandoverXapp(XappCore):
                 "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
         control = "sent, not awaited"
 
+        evidence = self.ran_evidence(e2_node_id)
+        evidence["control"] = control
+        return evidence
 
     def preflight(self, e2_node_id):
         if not PREFLIGHT:
@@ -164,6 +170,39 @@ class HandoverXapp(XappCore):
             raise RuntimeError(
                 "pre-flight: source gNB '{}' is known to the RIC but not CONNECTED. Connected "
                 "nodes: {}. Start the gNB".format(e2_node_id, connected or "none"))
+
+        if not KPM_SUBSCRIBE:
+            return
+
+        with self.metrics_lock:
+            entry = self.cell_metrics.get(e2_node_id)
+            subscribed = e2_node_id in self.kpm_subscribed
+
+        if entry is None:
+            print("[PRE] {} is CONNECTED but has sent no measurement report yet "
+                  "(subscribed={}) - proceeding".format(e2_node_id, subscribed))
+            return
+
+        age = time.time() - entry["updated_at"]
+        if age > PREFLIGHT_MAX_AGE_S:
+            raise RuntimeError(
+                "pre-flight: source gNB '{}' is CONNECTED but its last measurement report is "
+                "{:.0f}s old (limit {:.0f}s). The E2 association is likely stale - the handover "
+                "would probably be silently lost".format(e2_node_id, age, PREFLIGHT_MAX_AGE_S))
+
+        print("[PRE] {} healthy: report {:.1f}s old, metrics {}".format(
+            e2_node_id, age, entry.get("metrics", {})))
+
+    def ran_evidence(self, e2_node_id):
+        with self.metrics_lock:
+            entry = self.cell_metrics.get(e2_node_id)
+            if not entry:
+                return None
+            return {
+                "metrics": dict(entry.get("metrics", {})),
+                "report_age_seconds": round(time.time() - entry["updated_at"], 1),
+                "indication_count": entry.get("indication_count", 0),
+            }
 
     def kpm_indication_handler(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
         self.indication_count += 1
