@@ -166,6 +166,11 @@ class HandoverXapp(XappCore):
                 "pre-flight: cannot reach the E2 Manager at {} ({}: {}) - the RIC platform itself "
                 "may be unhealthy".format(E2MGR_URI, type(e).__name__, e))
 
+        if e2_node_id not in known:
+            raise RuntimeError(
+                "pre-flight: '{}' is not an E2 node known to the RIC. Known nodes: {}. "
+                "Correct e2_node_id in the policy".format(e2_node_id, sorted(known) or "none"))
+
         if e2_node_id not in connected:
             raise RuntimeError(
                 "pre-flight: source gNB '{}' is known to the RIC but not CONNECTED. Connected "
