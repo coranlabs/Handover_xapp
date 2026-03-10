@@ -31,6 +31,8 @@ from lib.xapp_core import XappCore
 
 A1_POLICY_REQ = 20010
 A1_POLICY_RESP = 20011
+RIC_CONTROL_ACK = 12041
+RIC_CONTROL_FAILURE = 12042
 
 DEFAULT_POLICY_TYPE_ID = 20100
 E2MGR_URI = os.getenv("E2MGR_URI", "http://service-ricplt-e2mgr-http.ricplt:3800")
@@ -53,6 +55,8 @@ class HandoverXapp(XappCore):
         self.policy_type_id = policy_type_id
         self.handler_id = os.getenv("HOSTNAME", "handover-xapp")
         self.rmr_hooks[A1_POLICY_REQ] = self.a1_policy_handler
+        self.rmr_hooks[RIC_CONTROL_ACK] = self.control_outcome_handler
+        self.rmr_hooks[RIC_CONTROL_FAILURE] = self.control_outcome_handler
         self.indication_count = 0
         self.kpm_subscribed = set()
         self.cell_metrics = {}
@@ -60,6 +64,15 @@ class HandoverXapp(XappCore):
         self.metrics_lock = threading.Lock()
         self.waiting_for_nodes = None
         self.register_http_endpoints()
+
+    def control_outcome_handler(self, summary, payload, sbuf):
+        outcome = "ACK" if summary["message type"] == RIC_CONTROL_ACK else "FAILURE"
+        try:
+            e2_node_id = summary["meid"].decode("utf-8").rstrip("\x00").strip()
+        except Exception:
+            e2_node_id = ""
+
+        print("[E2] RIC Control {} from {}".format(outcome, e2_node_id))
 
     def a1_policy_handler(self, summary, payload, sbuf):
         policy_type_id = self.policy_type_id
