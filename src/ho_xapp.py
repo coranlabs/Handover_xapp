@@ -48,6 +48,9 @@ KPM_METRICS = [m for m in os.getenv(
 PREFLIGHT = os.getenv("PREFLIGHT", "true").lower() == "true"
 PREFLIGHT_MAX_AGE_S = float(os.getenv("PREFLIGHT_MAX_AGE_S", "0")) or (3 * KPM_REPORT_PERIOD_MS / 1000.0)
 
+CONTROL_AWAIT = os.getenv("CONTROL_AWAIT", "true").lower() == "true"
+CONTROL_TIMEOUT_S = float(os.getenv("CONTROL_TIMEOUT_S", "5"))
+
 
 class HandoverXapp(XappCore):
     def __init__(self, config, http_server_port, rmr_port, policy_type_id):
@@ -62,6 +65,8 @@ class HandoverXapp(XappCore):
         self.cell_metrics = {}
         self.subscription_state = {}
         self.metrics_lock = threading.Lock()
+        self.pending_lock = threading.Lock()
+        self.pending_controls = {}
         self.waiting_for_nodes = None
         self.register_http_endpoints()
 
@@ -72,7 +77,20 @@ class HandoverXapp(XappCore):
         except Exception:
             e2_node_id = ""
 
+        with self.pending_lock:
+            entry = self.pending_controls.get(e2_node_id)
+            if entry is None and len(self.pending_controls) == 1:
+                e2_node_id, entry = next(iter(self.pending_controls.items()))
+            if entry is not None:
+                entry["outcome"] = outcome
+
+        if entry is None:
+            print("[E2] RIC Control {} for meid '{}' with no handover waiting - ignoring".format(
+                outcome, e2_node_id))
+            return
+
         print("[E2] RIC Control {} from {}".format(outcome, e2_node_id))
+        entry["event"].set()
 
     def a1_policy_handler(self, summary, payload, sbuf):
         policy_type_id = self.policy_type_id
@@ -154,19 +172,49 @@ class HandoverXapp(XappCore):
         self.preflight(e2_node_id)
         self.handover_ctrl.bind_function_id(self.resolve_ran_function_id(e2_node_id))
 
+        event = threading.Event()
+        with self.pending_lock:
+            self.pending_controls[e2_node_id] = {"event": event, "outcome": None}
+
         print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
             e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
-        if not self.handover_ctrl.order_ue_handover(
-                e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id):
-            raise RuntimeError(
-                "RIC Control Request to {} was not routed by RMR. The node is CONNECTED in the E2 "
-                "Manager, so this is a routing fault, not a dead node - check that a route for "
-                "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
-        control = "sent, not awaited"
+        try:
+            if not self.handover_ctrl.order_ue_handover(
+                    e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id):
+                raise RuntimeError(
+                    "RIC Control Request to {} was not routed by RMR. The node is CONNECTED in the E2 "
+                    "Manager, so this is a routing fault, not a dead node - check that a route for "
+                    "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
+            control = self.await_control_outcome(e2_node_id, event)
+        finally:
+            with self.pending_lock:
+                self.pending_controls.pop(e2_node_id, None)
 
         evidence = self.ran_evidence(e2_node_id)
         evidence["control"] = control
         return evidence
+
+    def await_control_outcome(self, e2_node_id, event):
+        if not CONTROL_AWAIT:
+            return "sent, not awaited"
+
+        if not event.wait(CONTROL_TIMEOUT_S):
+            raise RuntimeError(
+                "no RIC Control Acknowledge or Failure from '{}' within {:.0f}s. The request was "
+                "sent and routed, so the handover may or may not have run - treat it as "
+                "unconfirmed".format(e2_node_id, CONTROL_TIMEOUT_S))
+
+        with self.pending_lock:
+            entry = self.pending_controls.get(e2_node_id) or {}
+            outcome = entry.get("outcome")
+
+        if outcome == "ACK":
+            return "acknowledged"
+
+        raise RuntimeError(
+            "gNB '{}' rejected the handover with a RIC Control Failure. Usual causes: the UE is "
+            "not on this gNB (check amf_ue_ngap_id), or the target cell is not a configured "
+            "neighbour of it".format(e2_node_id))
 
     def preflight(self, e2_node_id):
         if not PREFLIGHT:
