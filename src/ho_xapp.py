@@ -67,8 +67,17 @@ class HandoverXapp(XappCore):
         self.metrics_lock = threading.Lock()
         self.pending_lock = threading.Lock()
         self.pending_controls = {}
+        self.node_locks = {}
         self.waiting_for_nodes = None
         self.register_http_endpoints()
+
+    def node_lock(self, e2_node_id):
+        with self.pending_lock:
+            lock = self.node_locks.get(e2_node_id)
+            if lock is None:
+                lock = threading.Lock()
+                self.node_locks[e2_node_id] = lock
+            return lock
 
     def control_outcome_handler(self, summary, payload, sbuf):
         outcome = "ACK" if summary["message type"] == RIC_CONTROL_ACK else "FAILURE"
@@ -169,26 +178,27 @@ class HandoverXapp(XappCore):
 
         e2_node_id = p.get("e2_node_id") or self.resolve_source_gnb()
 
-        self.preflight(e2_node_id)
-        self.handover_ctrl.bind_function_id(self.resolve_ran_function_id(e2_node_id))
+        with self.node_lock(e2_node_id):
+            self.preflight(e2_node_id)
+            self.handover_ctrl.bind_function_id(self.resolve_ran_function_id(e2_node_id))
 
-        event = threading.Event()
-        with self.pending_lock:
-            self.pending_controls[e2_node_id] = {"event": event, "outcome": None}
-
-        print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
-            e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
-        try:
-            if not self.handover_ctrl.order_ue_handover(
-                    e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id):
-                raise RuntimeError(
-                    "RIC Control Request to {} was not routed by RMR. The node is CONNECTED in the E2 "
-                    "Manager, so this is a routing fault, not a dead node - check that a route for "
-                    "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
-            control = self.await_control_outcome(e2_node_id, event)
-        finally:
+            event = threading.Event()
             with self.pending_lock:
-                self.pending_controls.pop(e2_node_id, None)
+                self.pending_controls[e2_node_id] = {"event": event, "outcome": None}
+
+            print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
+                e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
+            try:
+                if not self.handover_ctrl.order_ue_handover(
+                        e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id):
+                    raise RuntimeError(
+                        "RIC Control Request to {} was not routed by RMR. The node is CONNECTED in the E2 "
+                        "Manager, so this is a routing fault, not a dead node - check that a route for "
+                        "message type 12040 with this meid exists in the Routing Manager".format(e2_node_id))
+                control = self.await_control_outcome(e2_node_id, event)
+            finally:
+                with self.pending_lock:
+                    self.pending_controls.pop(e2_node_id, None)
 
         evidence = self.ran_evidence(e2_node_id)
         evidence["control"] = control
