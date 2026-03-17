@@ -68,8 +68,13 @@ class HandoverXapp(XappCore):
         self.pending_lock = threading.Lock()
         self.pending_controls = {}
         self.node_locks = {}
+        self.send_lock = threading.Lock()
         self.waiting_for_nodes = None
         self.register_http_endpoints()
+
+    def push_rmr(self, e2_node_id, payload, mtype, retries=5):
+        with self.send_lock:
+            return super(HandoverXapp, self).push_rmr(e2_node_id, payload, mtype, retries)
 
     def node_lock(self, e2_node_id):
         with self.pending_lock:
