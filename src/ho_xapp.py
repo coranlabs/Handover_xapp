@@ -23,6 +23,8 @@ import sys
 import threading
 import time
 
+import logging
+
 import requests
 
 import ricxappframe.xapp_rest as ricrest
@@ -50,6 +52,15 @@ PREFLIGHT_MAX_AGE_S = float(os.getenv("PREFLIGHT_MAX_AGE_S", "0")) or (3 * KPM_R
 
 CONTROL_AWAIT = os.getenv("CONTROL_AWAIT", "true").lower() == "true"
 CONTROL_TIMEOUT_S = float(os.getenv("CONTROL_TIMEOUT_S", "5"))
+
+logging.basicConfig(
+    level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s.%(msecs)03dZ %(levelname)-7s %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+    stream=sys.stdout,
+)
+logging.Formatter.converter = time.gmtime
+log = logging.getLogger("handover-xapp")
 
 
 class HandoverXapp(XappCore):
@@ -99,11 +110,11 @@ class HandoverXapp(XappCore):
                 entry["outcome"] = outcome
 
         if entry is None:
-            print("[E2] RIC Control {} for meid '{}' with no handover waiting - ignoring".format(
+            log.warning("[E2] RIC Control {} for meid '{}' with no handover waiting - ignoring".format(
                 outcome, e2_node_id))
             return
 
-        print("[E2] RIC Control {} from {}".format(outcome, e2_node_id))
+        log.info("[E2] RIC Control {} from {}".format(outcome, e2_node_id))
         entry["event"].set()
 
     def a1_policy_handler(self, summary, payload, sbuf):
@@ -115,15 +126,15 @@ class HandoverXapp(XappCore):
             policy_instance_id = req.get("policy_instance_id")
             policy_type_id = int(req.get("policy_type_id", -1))
         except Exception as e:
-            print("[A1] cannot parse policy: {}: {}".format(type(e).__name__, e))
+            log.error("[A1] cannot parse policy: {}: {}".format(type(e).__name__, e))
             self.send_a1_response(policy_type_id, policy_instance_id, "ERROR",
                                   reason="malformed A1 policy: {}: {}".format(type(e).__name__, e))
             return
 
-        print("[A1] {} policy_type={} instance={}".format(operation, policy_type_id, policy_instance_id))
+        log.info("[A1] {} policy_type={} instance={}".format(operation, policy_type_id, policy_instance_id))
 
         if policy_type_id != self.policy_type_id:
-            print("[A1] ignoring policy type {} (mine is {})".format(policy_type_id, self.policy_type_id))
+            log.warning("[A1] ignoring policy type {} (mine is {})".format(policy_type_id, self.policy_type_id))
             return
 
         if operation == "DELETE":
@@ -139,7 +150,7 @@ class HandoverXapp(XappCore):
             if not isinstance(p, dict):
                 raise ValueError("policy payload must be a JSON object, got {}".format(type(p).__name__))
         except Exception as e:
-            print("[A1] cannot parse policy payload: {}: {}".format(type(e).__name__, e))
+            log.error("[A1] cannot parse policy payload: {}: {}".format(type(e).__name__, e))
             self.send_a1_response(policy_type_id, policy_instance_id, "ERROR",
                                   reason="malformed policy payload: {}: {}".format(type(e).__name__, e))
             return
@@ -153,7 +164,7 @@ class HandoverXapp(XappCore):
             evidence = self.execute_handover(p)
             self.send_a1_response(policy_type_id, policy_instance_id, "OK", ran=evidence)
         except Exception as e:
-            print("[A1] handover failed: {}".format(e))
+            log.error("[A1] handover failed: {}".format(e))
             self.send_a1_response(policy_type_id, policy_instance_id, "ERROR", reason=str(e))
 
     def send_a1_response(self, policy_type_id, policy_instance_id, status, reason=None, ran=None):
@@ -168,7 +179,7 @@ class HandoverXapp(XappCore):
         if ran:
             resp["ran"] = ran
         self.push_rmr("", json.dumps(resp).encode(), A1_POLICY_RESP)
-        print("[A1] responded {} for instance {}".format(status, policy_instance_id))
+        log.info("[A1] responded {} for instance {}".format(status, policy_instance_id))
 
     def execute_handover(self, p):
         for field in ("amf_ue_ngap_id", "target_nr_cell_id", "plmn"):
@@ -191,7 +202,7 @@ class HandoverXapp(XappCore):
             with self.pending_lock:
                 self.pending_controls[e2_node_id] = {"event": event, "outcome": None}
 
-            print("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
+            log.info("[E2] control handover: e2_node={} ue(amf_ue_ngap_id)={} f1ap_id={} plmn={} target_nci=0x{:x}".format(
                 e2_node_id, amf_ue_ngap_id, gnb_cu_ue_f1ap_id, plmn, target_nr_cell_id))
             try:
                 if not self.handover_ctrl.order_ue_handover(
@@ -260,7 +271,7 @@ class HandoverXapp(XappCore):
             subscribed = e2_node_id in self.kpm_subscribed
 
         if entry is None:
-            print("[PRE] {} is CONNECTED but has sent no measurement report yet "
+            log.warning("[PRE] {} is CONNECTED but has sent no measurement report yet "
                   "(subscribed={}) - proceeding".format(e2_node_id, subscribed))
             return
 
@@ -271,7 +282,7 @@ class HandoverXapp(XappCore):
                 "{:.0f}s old (limit {:.0f}s). The E2 association is likely stale - the handover "
                 "would probably be silently lost".format(e2_node_id, age, PREFLIGHT_MAX_AGE_S))
 
-        print("[PRE] {} healthy: report {:.1f}s old, metrics {}".format(
+        log.info("[PRE] {} healthy: report {:.1f}s old, metrics {}".format(
             e2_node_id, age, entry.get("metrics", {})))
 
     def ran_evidence(self, e2_node_id):
@@ -290,7 +301,7 @@ class HandoverXapp(XappCore):
         try:
             metrics, granularity = self.parse_kpm_indication(indication_msg)
         except Exception as e:
-            print("[KPM] indication #{} from {} - decode failed: {}: {}".format(
+            log.error("[KPM] indication #{} from {} - decode failed: {}: {}".format(
                 self.indication_count, e2_agent_id, type(e).__name__, e))
             return
 
@@ -302,7 +313,7 @@ class HandoverXapp(XappCore):
             entry["subscription_id"] = subscription_id
             entry["indication_count"] = entry.get("indication_count", 0) + 1
 
-        print("[KPM] indication #{} from {} sub={} {}".format(
+        log.info("[KPM] indication #{} from {} sub={} {}".format(
             self.indication_count, e2_agent_id, subscription_id,
             " ".join("{}={}".format(k, v) for k, v in sorted(metrics.items())) or "(no metrics)"))
 
@@ -380,19 +391,19 @@ class HandoverXapp(XappCore):
 
     def try_kpm_subscribe(self):
         if not KPM_SUBSCRIBE:
-            print("[KPM] subscription disabled (set KPM_SUBSCRIBE=true to enable)")
+            log.info("[KPM] subscription disabled (set KPM_SUBSCRIBE=true to enable)")
             return
 
         try:
             nodes = self.connected_e2_nodes()
         except Exception as e:
-            print("[KPM] cannot reach E2 Manager: {}".format(e))
+            log.error("[KPM] cannot reach E2 Manager: {}".format(e))
             return
 
         current = set(nodes)
         dropped = self.kpm_subscribed - current
         if dropped:
-            print("[KPM] nodes no longer connected, clearing subscription state: {}".format(sorted(dropped)))
+            log.warning("[KPM] nodes no longer connected, clearing subscription state: {}".format(sorted(dropped)))
             self.kpm_subscribed -= dropped
             with self.metrics_lock:
                 for node_id in dropped:
@@ -401,7 +412,7 @@ class HandoverXapp(XappCore):
 
         if not current:
             if self.waiting_for_nodes is not True:
-                print("[KPM] no CONNECTED E2 node yet - will retry every 30s until one appears")
+                log.info("[KPM] no CONNECTED E2 node yet - will retry every 30s until one appears")
                 self.waiting_for_nodes = True
             return
         self.waiting_for_nodes = False
@@ -412,7 +423,7 @@ class HandoverXapp(XappCore):
             try:
                 func_id = self.resolve_ran_function_id(node_id, E2SM_KPM_OID, "E2SM-KPM")
                 self.load_monitor.bind_function_id(func_id)
-                print("[KPM] subscribing to {} func={} period={}ms metrics={}".format(
+                log.info("[KPM] subscribing to {} func={} period={}ms metrics={}".format(
                     node_id, func_id, KPM_REPORT_PERIOD_MS, KPM_METRICS))
                 self.load_monitor.start_cell_report(
                     node_id, KPM_REPORT_PERIOD_MS, KPM_METRICS, KPM_GRANULARITY_MS,
@@ -425,9 +436,9 @@ class HandoverXapp(XappCore):
                         "metrics": KPM_METRICS,
                         "subscribed_at": time.time(),
                     }
-                print("[KPM] subscribe call returned for {}".format(node_id))
+                log.info("[KPM] subscribe call returned for {}".format(node_id))
             except Exception as e:
-                print("[KPM] subscribe FAILED for {}: {}: {}".format(node_id, type(e).__name__, e))
+                log.error("[KPM] subscribe FAILED for {}: {}: {}".format(node_id, type(e).__name__, e))
 
     def connected_e2_nodes(self):
         return self.e2_nodes()[1]
@@ -444,7 +455,7 @@ class HandoverXapp(XappCore):
     def resolve_ran_function_id(self, e2_node_id, oid=E2SM_RC_OID, label="E2SM-RC"):
         if RAN_FUNC_ID_OVERRIDE and oid == E2SM_RC_OID:
             fid = int(RAN_FUNC_ID_OVERRIDE)
-            print("[E2] RAN function id {} forced by RAN_FUNC_ID env".format(fid))
+            log.info("[E2] RAN function id {} forced by RAN_FUNC_ID env".format(fid))
             return fid
 
         r = requests.get("{}/v1/nodeb/{}".format(E2MGR_URI, e2_node_id), timeout=5)
@@ -467,7 +478,7 @@ class HandoverXapp(XappCore):
                 raw = definition.encode() if isinstance(definition, str) else b""
             advertised.append(fid)
             if oid.encode() in raw:
-                print("[E2] discovered {} (OID {}) as RAN function id {} on {}".format(
+                log.info("[E2] discovered {} (OID {}) as RAN function id {} on {}".format(
                     label, oid, fid, e2_node_id))
                 return int(fid)
 
@@ -492,19 +503,19 @@ class HandoverXapp(XappCore):
                 "multiple CONNECTED E2 nodes {} - policy must set e2_node_id to the source "
                 "gNB".format(sorted(connected)))
         node_id = connected[0]
-        print("[E2] single connected E2 node, using as source gNB: {}".format(node_id))
+        log.info("[E2] single connected E2 node, using as source gNB: {}".format(node_id))
         return node_id
 
     @XappCore.launch_main
     def start(self):
-        print("Handover xApp running: waiting for A1 policy (type {}) ...".format(self.policy_type_id))
+        log.info("Handover xApp running: waiting for A1 policy (type {}) ...".format(self.policy_type_id))
         ticks = 0
         while self.is_active:
             if KPM_SUBSCRIBE and ticks % 30 == 0:
                 try:
                     self.try_kpm_subscribe()
                 except Exception as e:
-                    print("[KPM] subscription poll failed: {}: {}".format(type(e).__name__, e))
+                    log.error("[KPM] subscription poll failed: {}: {}".format(type(e).__name__, e))
             ticks += 1
             time.sleep(1)
 
