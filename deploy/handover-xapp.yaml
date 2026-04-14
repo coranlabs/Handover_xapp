@@ -1,0 +1,131 @@
+# Copyright 2025-2026 coRAN LABS Private Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-ricxapp-handover-xapp-rmr
+  namespace: ricxapp
+  labels:
+    app: handover-xapp
+spec:
+  type: ClusterIP
+  selector:
+    app: handover-xapp
+  ports:
+    - name: rmr-data
+      port: 4560
+      targetPort: 4560
+      protocol: TCP
+    - name: rmr-route
+      port: 4561
+      targetPort: 4561
+      protocol: TCP
+    - name: http
+      port: 8090
+      targetPort: 8090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-ricxapp-handover-xapp-http
+  namespace: ricxapp
+  labels:
+    app: handover-xapp
+spec:
+  type: ClusterIP
+  selector:
+    app: handover-xapp
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: handover-xapp
+  namespace: ricxapp
+  labels:
+    app: handover-xapp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: handover-xapp
+  template:
+    metadata:
+      labels:
+        app: handover-xapp
+    spec:
+      containers:
+        - name: handover-xapp
+          image: handover-xapp:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "ho_xapp.py", "--http_server_port", "8090"]
+          ports:
+            - name: rmr-data
+              containerPort: 4560
+            - name: rmr-route
+              containerPort: 4561
+            - name: http
+              containerPort: 8090
+          env:
+            - name: RMR_SRC_ID
+              value: service-ricxapp-handover-xapp-rmr.ricxapp
+            - name: RMR_LOG_VLEVEL
+              value: "0"
+            - name: LOG_LEVEL
+              value: INFO
+            - name: RMR_RTG_SVC
+              value: "4561"
+            - name: E2MGR_URI
+              value: http://service-ricplt-e2mgr-http.ricplt:3800
+            - name: SUBMGR_URI
+              value: http://service-ricplt-submgr-http.ricplt:8088/ric/v1
+            - name: POLICY_TYPE_ID
+              value: "20100"
+            - name: KPM_SUBSCRIBE
+              value: "true"
+            - name: KPM_REPORT_PERIOD_MS
+              value: "10000"
+            - name: KPM_METRICS
+              value: RRC.ConnMean,RRC.ConnMax,RRC.ConnEstabAtt
+            - name: PREFLIGHT
+              value: "true"
+            - name: CONTROL_AWAIT
+              value: "true"
+            - name: CONTROL_TIMEOUT_S
+              value: "5"
+          readinessProbe:
+            httpGet:
+              path: /ric/v1/xapp/health
+              port: 8090
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /ric/v1/xapp/health
+              port: 8090
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
