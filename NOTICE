@@ -1,0 +1,31 @@
+Handover xApp
+Copyright 2025-2026 coRAN LABS Private Limited
+
+Each path below carries the licence named against it.
+
+
+coRAN LABS Private Limited - Apache License 2.0
+-----------------------------------------------
+Full text: LICENSE (also LICENSES/Apache-2.0.txt)
+
+    Dockerfile
+    init/config-file.json
+    init/schema.json
+    src/ho_xapp.py
+    src/lib/cell_load_reports.py
+    src/lib/ue_handover_ctrl.py
+    src/lib/xapp_core.py
+
+The .asn files under src/lib/asn1 are transcriptions of O-RAN Alliance
+specifications (E2SM-RC v5.00, E2SM-KPM v4.00). The underlying specifications
+are the work of the O-RAN Alliance and are subject to its terms.
+
+
+O-RAN Software Community
+------------------------
+Not redistributed in this repository. Fetched at image build time by the
+Dockerfile and subject to their own licences:
+
+    ric-plt-xapp-frame-py    Apache-2.0    https://github.com/o-ran-sc/ric-plt-xapp-frame-py
+    RMR (librmr_si)          Apache-2.0    O-RAN SC packagecloud
+    riclibe2ap               Apache-2.0    O-RAN SC packagecloud
