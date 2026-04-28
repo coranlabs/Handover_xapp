@@ -65,6 +65,29 @@ curl -X PUT "$A1/policytypes/20100/policies/ho-1" -H 'Content-Type: application/
 }'
 ```
 
+## Configuration
+
+| Variable | Default |
+| --- | --- |
+| `POLICY_TYPE_ID` | `20100` |
+| `E2MGR_URI` | `http://service-ricplt-e2mgr-http.ricplt:3800` |
+| `SUBMGR_URI` | `http://service-ricplt-submgr-http.ricplt:8088/ric/v1` |
+| `RMR_SRC_ID` | container hostname |
+| `RAN_FUNC_ID` | discovered by OID |
+| `KPM_SUBSCRIBE` | `false` |
+| `KPM_REPORT_PERIOD_MS` | `10000` |
+| `KPM_GRANULARITY_MS` | `10000` |
+| `KPM_METRICS` | `RRC.ConnMean,RRC.ConnMax,RRC.ConnEstabAtt` |
+| `PREFLIGHT` | `true` |
+| `PREFLIGHT_MAX_AGE_S` | 3 report periods |
+| `CONTROL_AWAIT` | `true` |
+| `CONTROL_TIMEOUT_S` | `5` |
+| `LOG_LEVEL` | `INFO` |
+| `RMR_LOG_VLEVEL` | unset |
+
+Command line: `--config`, `--http_server_port` (default 8090), `--rmr_port`
+(default 4560), `--policy_type_id`.
+
 ## HTTP endpoints
 
 | Endpoint | Purpose |
