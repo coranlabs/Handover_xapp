@@ -65,6 +65,20 @@ curl -X PUT "$A1/policytypes/20100/policies/ho-1" -H 'Content-Type: application/
 }'
 ```
 
+## Build and deploy
+
+See **[BUILD.md](BUILD.md)** for the full guide: building the image, loading it into
+the cluster's container runtime, deploying it as a Pod in the `ricxapp` namespace,
+registering it with the application manager, and troubleshooting.
+
+```bash
+docker build -t handover-xapp:1.0.0 .
+kubectl apply -f deploy/handover-xapp.yaml
+```
+
+The image fetches RMR and `riclibe2ap` from the O-RAN SC package repository and
+installs the O-RAN SC Python xApp framework at a pinned commit.
+
 ## Configuration
 
 | Variable | Default |
@@ -95,3 +109,10 @@ Command line: `--config`, `--http_server_port` (default 8090), `--rmr_port`
 | `GET /ric/v1/cells` | Latest measurements per E2 node, from E2SM-KPM indications |
 | `GET /ric/v1/subscriptions` | Subscription state per node |
 | `GET /ric/v1/xapp/health` | Liveness, subscription and indication counters |
+
+## Licensing
+
+Files written by coRAN LABS (the code under `src/`, the Dockerfile and the config under
+`init/`) are Apache-2.0. The `.asn` files under
+`src/lib/asn1` are transcriptions of O-RAN Alliance specifications. See [NOTICE](NOTICE)
+for the file-by-file breakdown and the third-party components fetched at build time.
