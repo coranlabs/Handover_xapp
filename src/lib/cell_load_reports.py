@@ -44,7 +44,7 @@ class CellLoadMonitor(object):
             raise ValueError("period_ms must be a positive integer (ms)")
         trigger_bytes = self.wire_codec.encode_trigger(period_ms)
         action_bytes = self.wire_codec.encode_report_action(metrics, granularity_ms)
-        self.owner.open_e2_feed(node_id, self.func_id, trigger_bytes, action_bytes, report_callback, ServiceModel.CELL_REPORTS)
+        return self.owner.open_e2_feed(node_id, self.func_id, trigger_bytes, action_bytes, report_callback, ServiceModel.CELL_REPORTS)
 
     def decode_indication(self, indication):
         """Return (header, message) dicts decoded from a RIC indication."""

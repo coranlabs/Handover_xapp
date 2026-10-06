@@ -45,6 +45,7 @@ class XappCore(object):
         self.rest_port = rest_port_in
         self.rmr_listen_port = rmr_listen_in
         self.submgr_url = os.getenv("SUBMGR_URI", "http://service-ricplt-submgr-http.ricplt:8088/ric/v1")
+        self.submgr_timeout_s = float(os.getenv("SUBMGR_TIMEOUT_S", "10"))
         self.worker_thread = None
 
         if settings is not None:
@@ -55,6 +56,8 @@ class XappCore(object):
         self.handover_ctrl = HandoverController(self)
         # dict to store active subscriptions
         self.active_feeds = {}
+        self.early_feed_outcomes = {}
+        self.feeds_lock = threading.Lock()
         # msg_type -> callback(msg_info, wire_bytes, msg_buf) for message types the base
         # loop does not handle itself (e.g. A1_POLICY_REQ = 20010)
         self.rmr_hooks = {}
@@ -99,16 +102,29 @@ class XappCore(object):
     def _on_submgr_reply(self, handler_name, url_path, body, content_type):
         body = json.loads(body)
         sub_id = body['SubscriptionId']
-        indication_key = body['SubscriptionInstances'][0]["E2EventInstanceId"]  # subscription ID used in RIC indication
+        instance = (body.get('SubscriptionInstances') or [{}])[0]
+        indication_key = instance.get("E2EventInstanceId", 0)
         print("Received Subscription ID to E2EventInstanceId mapping: {} -> {}".format(sub_id, indication_key))
-        if sub_id in self.active_feeds:
-            self.active_feeds[sub_id].indication_key = indication_key
-            # update the key, as it is more convenient to use E2EventInstanceId that is used in RIC indication msgs
-            self.active_feeds[indication_key]= self.active_feeds.pop(sub_id)
+        failed = not indication_key
+        with self.feeds_lock:
+            if sub_id not in self.active_feeds:
+                self.early_feed_outcomes[sub_id] = indication_key
+                while len(self.early_feed_outcomes) > 256:
+                    self.early_feed_outcomes.pop(next(iter(self.early_feed_outcomes)))
+            elif failed:
+                self.active_feeds.pop(sub_id, None)
+            else:
+                self.active_feeds[sub_id].indication_key = indication_key
+                # update the key, as it is more convenient to use E2EventInstanceId that is used in RIC indication msgs
+                self.active_feeds[indication_key]= self.active_feeds.pop(sub_id)
+        self.on_feed_outcome(sub_id, indication_key, failed, instance)
 
         reply = self._make_rest_reply()
         reply['payload'] = ("{}")
         return reply
+
+    def on_feed_outcome(self, feed_id, indication_key, failed, instance):
+        pass
 
     def open_e2_feed(self, node_id, func_id, trigger_bytes, action_bytes, report_callback, service_model=ServiceModel.UNKNOWN):
         """Send a RIC Subscription Request via the Subscription Manager and remember its callback."""
@@ -129,7 +145,11 @@ class XappCore(object):
 
         # Create and send RIC Subscription Request
         sub_request = self.submgr_client.SubscriptionParams(None, self.callback_endpoint, node_id, func_id, None, [sub_detail])
-        body, fail_reason, http_code  = self.submgr_client.Subscribe(sub_request)
+        reply = self.submgr_client.api.request(method="POST", url=self.submgr_url + "/subscriptions", headers=None,
+                                               body=sub_request.to_dict(), _request_timeout=self.submgr_timeout_s)
+        body, fail_reason, http_code = reply.data, reply.reason, reply.status
+        if http_code not in (200, 201):
+            raise RuntimeError("Subscription Manager answered HTTP {} {}: {}".format(http_code, fail_reason, body))
 
         # Decode RIC Subscription Response
         try:
@@ -143,22 +163,48 @@ class XappCore(object):
         feed.feed_id = feed_id
         feed.on_report = report_callback
         # Store active subscription in the dict
-        self.active_feeds[feed_id] = feed
+        with self.feeds_lock:
+            early = self.early_feed_outcomes.pop(feed_id, None)
+            if early is None:
+                self.active_feeds[feed_id] = feed
+            elif early:
+                feed.indication_key = early
+                self.active_feeds[early] = feed
+        return feed_id
 
     def close_e2_feed(self, feed_id):
-        """Cancel one subscription. Returns True if the Subscription Manager confirmed (204)."""
+        """Cancel one subscription. Returns the HTTP status of the Subscription Manager."""
         print("Unsubscribe Subscription ID: ", feed_id)
-        body, fail_reason, http_code  = self.submgr_client.UnSubscribe(feed_id)
-        if (http_code == 204):
-            print("Successfully unsubscribed from Subscription ID: ", feed_id)
-            return True
-        print("Error during unsubscribing from Subscription ID: ", feed_id)
-        return False
+        try:
+            reply = self.submgr_client.api.request(method="DELETE", url=self.submgr_url + "/subscriptions/" + feed_id,
+                                                   headers=None, _request_timeout=self.submgr_timeout_s)
+            http_code = reply.status
+        except Exception as err:
+            http_code = getattr(err, "status", None)
+            if http_code is None:
+                raise
+        if http_code in (200, 204, 404):
+            print("Unsubscribed (HTTP {}) Subscription ID: ".format(http_code), feed_id)
+        else:
+            print("Error during unsubscribing from Subscription ID: ", feed_id, http_code)
+        return http_code
+
+    def forget_feed(self, feed_id):
+        with self.feeds_lock:
+            for key, feed in list(self.active_feeds.items()):
+                if feed.feed_id == feed_id:
+                    self.active_feeds.pop(key, None)
+            self.early_feed_outcomes.pop(feed_id, None)
 
     def close_all_feeds(self):
         """Cancel every active subscription (used on shutdown)."""
-        for feed in self.active_feeds.values():
-            self.close_e2_feed(feed.feed_id)
+        with self.feeds_lock:
+            feed_ids = sorted({feed.feed_id for feed in self.active_feeds.values() if feed.feed_id})
+        for feed_id in feed_ids:
+            try:
+                self.close_e2_feed(feed_id)
+            except Exception as err:
+                print("Error during unsubscribing from Subscription ID: ", feed_id, err)
 
     def push_rmr(self, node_id, wire_bytes, msg_type, max_tries=5):
         """Send `wire_bytes` as RMR message `msg_type` to the node `node_id`. Returns True if RMR accepted it."""
@@ -249,7 +295,7 @@ class XappCore(object):
         rmr.rmr_close(self.rmr_ctx)
         self.is_active = False
         if (self.worker_thread is not None):
-            self.worker_thread.join()
+            self.worker_thread.join(timeout=15)
         sys.exit(0)
 
     def on_signal(self, signum, stack_frame):
