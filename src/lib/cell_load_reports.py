@@ -46,6 +46,30 @@ class CellLoadMonitor(object):
         action_bytes = self.wire_codec.encode_report_action(metrics, granularity_ms)
         return self.owner.open_e2_feed(node_id, self.func_id, trigger_bytes, action_bytes, report_callback, ServiceModel.CELL_REPORTS)
 
+    def _start_ue_level_report(self, node_id, period_ms, action_bytes, report_callback):
+        if not node_id:
+            raise ValueError("node_id is required for a KPM report")
+        if not (isinstance(period_ms, int) and period_ms > 0):
+            raise ValueError("period_ms must be a positive integer (ms)")
+        trigger_bytes = self.wire_codec.encode_trigger(period_ms)
+        return self.owner.open_e2_feed(node_id, self.func_id, trigger_bytes, action_bytes, report_callback, ServiceModel.CELL_REPORTS)
+
+    def start_ue_report(self, node_id, period_ms, ue_id, metrics, granularity_ms, report_callback):
+        action_bytes = self.wire_codec.encode_ue_action(ue_id, metrics, granularity_ms)
+        return self._start_ue_level_report(node_id, period_ms, action_bytes, report_callback)
+
+    def start_condition_report(self, node_id, period_ms, conditions, metrics, granularity_ms, report_callback):
+        action_bytes = self.wire_codec.encode_condition_action(conditions, metrics, granularity_ms)
+        return self._start_ue_level_report(node_id, period_ms, action_bytes, report_callback)
+
+    def start_matched_ue_report(self, node_id, period_ms, ue_conditions, metrics, granularity_ms, report_callback):
+        action_bytes = self.wire_codec.encode_matched_ue_action(ue_conditions, metrics, granularity_ms)
+        return self._start_ue_level_report(node_id, period_ms, action_bytes, report_callback)
+
+    def start_ue_list_report(self, node_id, period_ms, ue_ids, metrics, granularity_ms, report_callback):
+        action_bytes = self.wire_codec.encode_ue_list_action(ue_ids, metrics, granularity_ms)
+        return self._start_ue_level_report(node_id, period_ms, action_bytes, report_callback)
+
     def decode_indication(self, indication):
         """Return (header, message) dicts decoded from a RIC indication."""
         hdr = self.wire_codec.decode_header(indication.indication_header)
@@ -80,6 +104,60 @@ class CellLoadCodec(object):
                       'granulPeriod': granularity_ms
                       })
                  }
+        return self.asn_codec.encode('E2SM-KPM-ActionDefinition', action_def)
+
+    @staticmethod
+    def _meas_info(metrics):
+        if not isinstance(metrics, list):
+            metrics = [metrics]
+        if not metrics:
+            raise ValueError("at least one metric name is required")
+        return [{'measType': ('measName', metric), 'labelInfoList': [{'measLabel': {'noLabel': 'true'}}]}
+                for metric in metrics]
+
+    @staticmethod
+    def _du_ue_id(f1ap_ue_id):
+        return ('gNB-DU-UEID', {'gNB-CU-UE-F1AP-ID': f1ap_ue_id})
+
+    def encode_ue_action(self, ue_id, metrics, granularity_ms=100):
+        action_def = {'ric-Style-Type': 2,
+                      'actionDefinition-formats': ('actionDefinition-Format2', {
+                          'ueID': self._du_ue_id(ue_id),
+                          'subscriptInfo': {'measInfoList': self._meas_info(metrics), 'granulPeriod': granularity_ms}
+                          })
+                     }
+        return self.asn_codec.encode('E2SM-KPM-ActionDefinition', action_def)
+
+    def encode_condition_action(self, conditions, metrics, granularity_ms=100):
+        if not isinstance(metrics, list):
+            metrics = [metrics]
+        if not metrics:
+            raise ValueError("at least one metric name is required")
+        action_def = {'ric-Style-Type': 3,
+                      'actionDefinition-formats': ('actionDefinition-Format3', {
+                          'measCondList': [{'measType': ('measName', metric), 'matchingCond': conditions}
+                                           for metric in metrics],
+                          'granulPeriod': granularity_ms
+                          })
+                     }
+        return self.asn_codec.encode('E2SM-KPM-ActionDefinition', action_def)
+
+    def encode_matched_ue_action(self, ue_conditions, metrics, granularity_ms=100):
+        action_def = {'ric-Style-Type': 4,
+                      'actionDefinition-formats': ('actionDefinition-Format4', {
+                          'matchingUeCondList': ue_conditions,
+                          'subscriptionInfo': {'measInfoList': self._meas_info(metrics), 'granulPeriod': granularity_ms}
+                          })
+                     }
+        return self.asn_codec.encode('E2SM-KPM-ActionDefinition', action_def)
+
+    def encode_ue_list_action(self, ue_ids, metrics, granularity_ms=100):
+        action_def = {'ric-Style-Type': 5,
+                      'actionDefinition-formats': ('actionDefinition-Format5', {
+                          'matchingUEidList': [{'ueID': self._du_ue_id(ue_id)} for ue_id in ue_ids],
+                          'subscriptionInfo': {'measInfoList': self._meas_info(metrics), 'granulPeriod': granularity_ms}
+                          })
+                     }
         return self.asn_codec.encode('E2SM-KPM-ActionDefinition', action_def)
 
     def decode_header(self, raw):

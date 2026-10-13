@@ -40,6 +40,8 @@ def bare_xapp():
     x.node_caps = {}
     x.node_stamps = {}
     x.cell_metrics = {}
+    x.ue_metrics = {}
+    x.ue_plan = {"enabled": False}
     x.unsubscribed = []
     x.pending_deletes = set()
     x.close_e2_feed = lambda sid: x.unsubscribed.append(sid) or 204

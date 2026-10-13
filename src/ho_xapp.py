@@ -31,6 +31,7 @@ import requests
 import ricxappframe.xapp_rest as ricrest
 
 from lib import e2_nodes
+from lib import kpm_ue
 from lib.xapp_core import XappCore
 
 A1_POLICY_REQ = 20010
@@ -62,6 +63,14 @@ KPM_METRICS_BY_ROLE = {
     e2_nodes.ROLE_OTHER: KPM_METRICS,
 }
 KPM_RETRY_MAX_S = float(os.getenv("KPM_RETRY_MAX_S", "600"))
+KPM_UE_SUBSCRIBE = os.getenv("KPM_UE_SUBSCRIBE", "true").lower() == "true"
+KPM_UE_STYLE = os.getenv("KPM_UE_STYLE", "4")
+KPM_METRICS_UE = _metric_list(
+    "KPM_METRICS_UE", "DRB.UEThpDl,DRB.UEThpUl,DRB.RlcSduTransmittedVolumeDL,DRB.RlcSduTransmittedVolumeUL")
+KPM_UE_CONDITION = os.getenv("KPM_UE_CONDITION", "ul-rSRP:lessthan:1000")
+KPM_UE_IDS = os.getenv("KPM_UE_IDS", "")
+KPM_UE_SCHEDULER_METRICS = ("RRU.PrbUsedDl", "RRU.PrbUsedUl", "RRU.PrbTotDl", "RRU.PrbTotUl", "DRB.AirIfDelayUl")
+UE_SLOT = "#ue"
 
 APPMGR_URI = os.getenv("APPMGR_URI", "http://service-ricplt-appmgr-http.ricplt:8080")
 XAPP_REGISTER = os.getenv("XAPP_REGISTER", "true").lower() == "true"
@@ -105,6 +114,8 @@ class HandoverXapp(XappCore):
         self.indication_count = 0
         self.kpm_subscribed = set()
         self.cell_metrics = {}
+        self.ue_metrics = {}
+        self.ue_plan = self.load_ue_plan()
         self.subscription_state = {}
         self.metrics_lock = threading.Lock()
         self.pending_lock = threading.Lock()
@@ -147,6 +158,107 @@ class HandoverXapp(XappCore):
                 node_id, state["cause"], state["retry_at"] - time.time()))
         else:
             log.info("[KPM] subscription to {} active, E2 event instance {}".format(node_id, e2_event_instance_id))
+
+    @staticmethod
+    def slot_node(slot):
+        return slot.split("#", 1)[0]
+
+    @staticmethod
+    def is_cell_slot(slot):
+        return "#" not in slot
+
+    def load_ue_plan(self):
+        if not KPM_UE_SUBSCRIBE:
+            return {"enabled": False, "reason": "KPM_UE_SUBSCRIBE=false"}
+        try:
+            style = int(KPM_UE_STYLE)
+            if style not in kpm_ue.UE_STYLES:
+                raise ValueError("KPM_UE_STYLE must be one of {}".format(kpm_ue.UE_STYLES))
+            if not KPM_METRICS_UE:
+                raise ValueError("KPM_METRICS_UE is empty")
+            plan = {"enabled": True, "style": style, "metrics": list(KPM_METRICS_UE)}
+            if style == 4:
+                plan["condition"] = kpm_ue.parse_test_condition(KPM_UE_CONDITION)
+            if style in kpm_ue.STYLES_NEEDING_UE_IDS:
+                plan["ue_ids"] = kpm_ue.parse_ue_ids(KPM_UE_IDS)
+                if not plan["ue_ids"]:
+                    raise ValueError("KPM_UE_STYLE {} needs KPM_UE_IDS (gNB-CU-UE-F1AP-ID list, from "
+                                     "/ric/v1/ues with style 4)".format(style))
+                if style == 5 and len(plan["ue_ids"]) < 2:
+                    raise ValueError("KPM_UE_STYLE 5 needs at least 2 ids in KPM_UE_IDS (E2SM-KPM "
+                                     "MatchingUEidPerSubList is SIZE(2..)); use style 2 for one UE")
+        except ValueError as e:
+            log.error("[KPM-UE] UE-level measurements disabled: {}".format(e))
+            return {"enabled": False, "reason": str(e)}
+        if style == 3 and len(plan["metrics"]) > 1:
+            log.warning("[KPM-UE] style 3 sends one condition per metric; OCUDU fills "
+                        "only the first condition that has UEs, so expect {} only".format(plan["metrics"][0]))
+        risky = [m for m in plan["metrics"] if m in KPM_UE_SCHEDULER_METRICS]
+        if risky and style in (4, 5):
+            log.warning("[KPM-UE] {} come from the gNB scheduler, the UE list from RLC. In OCUDU "
+                        "style {} then indexes past the end of its value list for a moment "
+                        "after a UE leaves. Prefer the DRB.* RLC metrics".format(risky, style))
+        log.info("[KPM-UE] UE-level measurements: style {} metrics {}{}{}".format(
+            style, plan["metrics"],
+            " condition {}".format(KPM_UE_CONDITION) if style == 4 else "",
+            " UEs (gNB-CU-UE-F1AP-ID) {}".format(plan["ue_ids"]) if "ue_ids" in plan else ""))
+        return plan
+
+    def ue_slots(self, node_id):
+        plan = self.ue_plan
+        if not plan.get("enabled"):
+            return []
+        if plan["style"] == 2:
+            return [("{}{}:{}".format(node_id, UE_SLOT, ue_id), ue_id) for ue_id in plan["ue_ids"]]
+        return [(node_id + UE_SLOT, None)]
+
+    def make_ue_handler(self, slot, single_ue_id):
+        single_ue = kpm_ue.du_ue_id(single_ue_id) if single_ue_id is not None else None
+
+        def handler(e2_agent_id, subscription_id, indication_hdr, indication_msg):
+            self.ue_indication_handler(slot, single_ue, e2_agent_id, subscription_id, indication_msg)
+        return handler
+
+    def ue_indication_handler(self, slot, single_ue, e2_agent_id, subscription_id, indication_msg):
+        self.indication_count += 1
+        try:
+            reports, granularity = kpm_ue.parse_ue_indication(indication_msg, single_ue)
+        except Exception as e:
+            log.error("[KPM-UE] indication #{} from {} - decode failed: {}: {}".format(
+                self.indication_count, e2_agent_id, type(e).__name__, e))
+            return
+        now = time.time()
+        with self.metrics_lock:
+            if slot not in self.kpm_subscribed:
+                return
+            entry = self.ue_metrics.setdefault(slot, {"node": self.slot_node(slot), "indication_count": 0})
+            entry["ues"] = {r["ue"]["key"]: {"ue": r["ue"], "metrics": r["metrics"], "updated_at": now}
+                            for r in reports}
+            entry["updated_at"] = now
+            entry["granularity_ms"] = granularity
+            entry["subscription_id"] = subscription_id
+            entry["indication_count"] += 1
+            st = self.subscription_state.get(slot)
+            if st is not None:
+                st["failures"] = 0
+        for r in reports:
+            log.info("[KPM-UE] indication #{} from {} ue {} {}".format(
+                self.indication_count, e2_agent_id, r["ue"]["key"],
+                " ".join("{}={}".format(k, v) for k, v in sorted(r["metrics"].items())) or "(no metrics)"))
+        if not reports:
+            log.info("[KPM-UE] indication #{} from {}: no UEs".format(self.indication_count, e2_agent_id))
+
+    def fresh_ues(self, now=None):
+        now = now or time.time()
+        limit = max(3 * KPM_REPORT_PERIOD_MS / 1000.0, 30.0)
+        out = []
+        with self.metrics_lock:
+            for slot, entry in self.ue_metrics.items():
+                for ue in (entry.get("ues") or {}).values():
+                    age = now - ue["updated_at"]
+                    if age <= limit:
+                        out.append((slot, entry.get("node"), ue, age))
+        return out
 
     def push_rmr(self, e2_node_id, payload, mtype, retries=5):
         with self.send_lock:
@@ -393,6 +505,10 @@ class HandoverXapp(XappCore):
                         "metrics": dict(other.get("metrics", {})),
                         "report_age_seconds": round(now - other["updated_at"], 1),
                     }
+        ues = [ue["ue"]["key"] for slot, node_id, ue, age in self.fresh_ues(now)
+               if node_id == e2_node_id or node_id in siblings]
+        if ues:
+            evidence["ues_reported"] = sorted(set(ues))
         return evidence
 
     def kpm_indication_handler(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
@@ -450,6 +566,7 @@ class HandoverXapp(XappCore):
         h.add_handler(h, "GET", "subscriptions", "/ric/v1/subscriptions", self.http_subscriptions)
         h.add_handler(h, "GET", "xapphealth", "/ric/v1/xapp/health", self.http_health)
         h.add_handler(h, "GET", "e2nodes", "/ric/v1/e2nodes", self.http_nodes)
+        h.add_handler(h, "GET", "ues", "/ric/v1/ues", self.http_ues)
 
     def _json_response(self, obj):
         resp = ricrest.initResponse()
@@ -486,6 +603,23 @@ class HandoverXapp(XappCore):
                 })
         return self._json_response(out)
 
+    def http_ues(self, name, path, data, ctype):
+        with self.nodes_lock:
+            caps = dict(self.node_caps)
+        out = []
+        for slot, node_id, ue, age in sorted(self.fresh_ues(), key=lambda x: (x[1], x[2]["ue"]["key"])):
+            c = caps.get(node_id) or {}
+            item = {"e2_node_id": node_id, "role": c.get("role"), "gnb": c.get("gnb"), "subscription": slot}
+            item.update({k: v for k, v in ue["ue"].items() if k != "key"})
+            item["ue"] = ue["ue"]["key"]
+            item["metrics"] = ue["metrics"]
+            item["age_seconds"] = round(age, 1)
+            out.append(item)
+        plan = {k: v for k, v in self.ue_plan.items() if k != "condition"}
+        if self.ue_plan.get("style") == 4:
+            plan["condition"] = KPM_UE_CONDITION
+        return self._json_response({"plan": plan, "ues": out})
+
     def http_subscriptions(self, name, path, data, ctype):
         with self.metrics_lock:
             state = {k: dict(v) for k, v in self.subscription_state.items()}
@@ -508,15 +642,20 @@ class HandoverXapp(XappCore):
         with self.metrics_lock:
             fresh = [n for n, e in self.cell_metrics.items()
                      if e.get("updated_at") and now - e["updated_at"] < 3 * (KPM_REPORT_PERIOD_MS / 1000.0)]
-            active = sorted(n for n, s in self.subscription_state.items() if s.get("state") == "active")
+            active = sorted(n for n, s in self.subscription_state.items()
+                            if s.get("state") == "active" and self.is_cell_slot(n))
+            ue_active = sorted(n for n, s in self.subscription_state.items()
+                               if s.get("state") == "active" and not self.is_cell_slot(n))
             failed = sorted(n for n, s in self.subscription_state.items() if s.get("state") == "failed")
         return self._json_response({
             "status": "healthy",
             "policy_type_id": self.policy_type_id,
             "kpm_enabled": KPM_SUBSCRIBE,
             "subscribed_nodes": active,
+            "ue_subscriptions": ue_active,
             "failed_subscriptions": failed,
             "nodes_reporting": fresh,
+            "ues_reporting": len({(u[1], u[2]["ue"]["key"]) for u in self.fresh_ues(now)}),
             "total_indications": self.indication_count,
             "registration": dict(self.registration),
         })
@@ -578,14 +717,15 @@ class HandoverXapp(XappCore):
             old = dict(self.subscription_state.get(node_id) or {})
             self.kpm_subscribed.discard(node_id)
             self.cell_metrics.pop(node_id, None)
+            self.ue_metrics.pop(node_id, None)
             subscription_id = old.get("subscription_id")
             if subscription_id:
                 self.sub_owner.pop(subscription_id, None)
             if failed:
                 failures = old.get("failures", 0) + 1
                 self.subscription_state[node_id] = {
-                    "state": "failed", "role": old.get("role"), "metrics": old.get("metrics"),
-                    "signature": old.get("signature"),
+                    "state": "failed", "role": old.get("role"), "style": old.get("style"),
+                    "metrics": old.get("metrics"), "signature": old.get("signature"),
                     "cause": reason, "failures": failures, "retry_at": time.time() + self.backoff_s(failures)}
             else:
                 self.subscription_state.pop(node_id, None)
@@ -616,10 +756,16 @@ class HandoverXapp(XappCore):
             for node_id, st in self.subscription_state.items():
                 if st.get("state") == "pending" and now - st.get("subscribed_at", now) > pending_limit:
                     expired.append((node_id, "no answer from the Subscription Manager in {:.0f}s".format(pending_limit)))
-                elif st.get("state") == "active":
+                elif st.get("state") == "active" and self.is_cell_slot(node_id):
                     last = (self.cell_metrics.get(node_id) or {}).get("updated_at") or st.get("active_at", now)
                     if now - last > silent_limit:
                         expired.append((node_id, "no RIC Indication for {:.0f}s".format(now - last)))
+            silent_nodes = {n for n, r in expired if self.is_cell_slot(n) and r.startswith("no RIC Indication")}
+            for slot, st in self.subscription_state.items():
+                if (not self.is_cell_slot(slot) and self.slot_node(slot) in silent_nodes
+                        and st.get("state") in ("pending", "active")):
+                    expired.append((slot, "cell reports from {} stopped, so its E2 subscriptions are "
+                                          "renewed together".format(self.slot_node(slot))))
         for node_id, reason in expired:
             self.forget_subscription(node_id, reason, failed=True)
 
@@ -637,12 +783,14 @@ class HandoverXapp(XappCore):
         with self.metrics_lock:
             tracked = {n: dict(s) for n, s in self.subscription_state.items()}
             tracked_ids = set(tracked) | set(self.kpm_subscribed)
-        for node_id in sorted(tracked_ids - current):
-            self.forget_subscription(node_id, "node no longer CONNECTED")
-        for node_id, st in sorted(tracked.items()):
+        for slot in sorted(tracked_ids):
+            if self.slot_node(slot) not in current:
+                self.forget_subscription(slot, "node no longer CONNECTED")
+        for slot, st in sorted(tracked.items()):
+            node_id = self.slot_node(slot)
             caps = caps_by_name.get(node_id)
             if node_id in current and caps is not None and st.get("signature") and st["signature"] != caps.get("signature"):
-                self.forget_subscription(node_id, "node re-ran E2 Setup or changed its RAN functions")
+                self.forget_subscription(slot, "node re-ran E2 Setup or changed its RAN functions")
 
         for subscription_id in sorted(self.pending_deletes):
             self.delete_subscription(subscription_id)
@@ -668,72 +816,128 @@ class HandoverXapp(XappCore):
 
         for node_id in sorted(current):
             caps = caps_by_name.get(node_id)
-            with self.metrics_lock:
-                state = dict(self.subscription_state.get(node_id) or {})
-                busy = node_id in self.kpm_subscribed
-            if busy or state.get("state") == "skipped":
-                continue
-            if state.get("state") == "failed" and now < (state.get("retry_at") or 0):
-                continue
             if caps is None:
                 continue
-            if not caps.get("kpm"):
-                with self.metrics_lock:
-                    self.subscription_state[node_id] = {"state": "skipped", "role": caps["role"],
-                                                        "signature": caps.get("signature"),
-                                                        "reason": "no E2SM-KPM RAN function"}
-                log.info("[KPM] {} offers no E2SM-KPM - not subscribing".format(node_id))
-                continue
+            self.subscribe_cell(node_id, caps, now)
+            if caps.get("kpm"):
+                self.subscribe_ues(node_id, caps, now)
 
-            metrics, missing = e2_nodes.kpm_metrics_for(caps, KPM_METRICS_BY_ROLE)
+        with self.metrics_lock:
+            for entry in self.ue_metrics.values():
+                limit = max(3 * KPM_REPORT_PERIOD_MS / 1000.0, 30.0)
+                entry["ues"] = {k: v for k, v in (entry.get("ues") or {}).items() if now - v["updated_at"] <= limit}
+
+    def slot_ready(self, slot, now):
+        with self.metrics_lock:
+            state = dict(self.subscription_state.get(slot) or {})
+            busy = slot in self.kpm_subscribed
+        if busy or state.get("state") == "skipped":
+            return None
+        if state.get("state") == "failed" and now < (state.get("retry_at") or 0):
+            return None
+        return state
+
+    def mark_skipped(self, slot, caps, reason, style):
+        with self.metrics_lock:
+            self.subscription_state[slot] = {"state": "skipped", "role": caps["role"], "style": style,
+                                             "signature": caps.get("signature"), "reason": reason}
+
+    def subscribe_cell(self, node_id, caps, now):
+        state = self.slot_ready(node_id, now)
+        if state is None:
+            return
+        if not caps.get("kpm"):
+            self.mark_skipped(node_id, caps, "no E2SM-KPM RAN function", 1)
+            log.info("[KPM] {} offers no E2SM-KPM - not subscribing".format(node_id))
+            return
+        metrics, missing = e2_nodes.kpm_metrics_for(caps, KPM_METRICS_BY_ROLE)
+        if missing:
+            log.warning("[KPM] {} ({}) does not offer {} in report style 1 - leaving them out".format(
+                node_id, caps["role"], missing))
+        if not metrics:
+            self.mark_skipped(node_id, caps, "none of the configured metrics for role {} is offered".format(
+                caps["role"]), 1)
+            log.info("[KPM] {} ({}): nothing to subscribe to".format(node_id, caps["role"]))
+            return
+        self.subscribe_slot(node_id, node_id, caps, 1, metrics, state, now,
+                            lambda: self.load_monitor.start_cell_report(
+                                node_id, KPM_REPORT_PERIOD_MS, metrics, KPM_GRANULARITY_MS,
+                                self.kpm_indication_handler))
+
+    def subscribe_ues(self, node_id, caps, now):
+        plan = self.ue_plan
+        if not plan.get("enabled") or not e2_nodes.kpm_offers_style(caps, plan["style"]):
+            return
+        style = plan["style"]
+        for slot, single_ue_id in self.ue_slots(node_id):
+            state = self.slot_ready(slot, now)
+            if state is None:
+                continue
+            metrics, missing = e2_nodes.kpm_offered(caps, plan["metrics"], style)
             if missing:
-                log.warning("[KPM] {} ({}) does not offer {} in report style 1 - leaving them out".format(
-                    node_id, caps["role"], missing))
+                log.warning("[KPM-UE] {} ({}) does not offer {} in report style {} - leaving them out".format(
+                    node_id, caps["role"], missing, style))
             if not metrics:
-                with self.metrics_lock:
-                    self.subscription_state[node_id] = {
-                        "state": "skipped", "role": caps["role"], "signature": caps.get("signature"),
-                        "reason": "none of the configured metrics for role {} is offered".format(caps["role"])}
-                log.info("[KPM] {} ({}): nothing to subscribe to".format(node_id, caps["role"]))
+                self.mark_skipped(slot, caps, "none of KPM_METRICS_UE is offered in style {}".format(style), style)
+                log.info("[KPM-UE] {} ({}): none of {} offered in style {}".format(
+                    node_id, caps["role"], plan["metrics"], style))
                 continue
+            handler = self.make_ue_handler(slot, single_ue_id)
+            if style == 2:
+                call = lambda: self.load_monitor.start_ue_report(
+                    node_id, KPM_REPORT_PERIOD_MS, single_ue_id, metrics, KPM_GRANULARITY_MS, handler)
+            elif style == 3:
+                call = lambda: self.load_monitor.start_condition_report(
+                    node_id, KPM_REPORT_PERIOD_MS, kpm_ue.style3_conditions(), metrics, KPM_GRANULARITY_MS, handler)
+            elif style == 4:
+                call = lambda: self.load_monitor.start_matched_ue_report(
+                    node_id, KPM_REPORT_PERIOD_MS, kpm_ue.style4_conditions(plan["condition"]), metrics,
+                    KPM_GRANULARITY_MS, handler)
+            else:
+                call = lambda: self.load_monitor.start_ue_list_report(
+                    node_id, KPM_REPORT_PERIOD_MS, plan["ue_ids"], metrics, KPM_GRANULARITY_MS, handler)
+            self.subscribe_slot(slot, node_id, caps, style, metrics, state, now, call)
 
-            func_id = caps["kpm"]["ran_function_id"]
-            log.info("[KPM] subscribing to {} ({}) func={} period={}ms metrics={}".format(
-                node_id, caps["role"], func_id, KPM_REPORT_PERIOD_MS, metrics))
+    def subscribe_slot(self, slot, node_id, caps, style, metrics, state, now, call):
+        tag = "[KPM]" if style == 1 else "[KPM-UE]"
+        func_id = caps["kpm"]["ran_function_id"]
+        log.info("{} subscribing to {} ({}) style={} func={} period={}ms metrics={}".format(
+            tag, slot, caps["role"], style, func_id, KPM_REPORT_PERIOD_MS, metrics))
+        with self.metrics_lock:
+            self.kpm_subscribed.add(slot)
+            self.subscription_state[slot] = {
+                "state": "pending", "role": caps["role"], "style": style, "ran_function_id": func_id,
+                "report_period_ms": KPM_REPORT_PERIOD_MS, "metrics": metrics,
+                "signature": caps.get("signature"), "subscribed_at": now,
+                "failures": state.get("failures", 0)}
+        try:
+            self.load_monitor.bind_function_id(func_id)
+            subscription_id = call()
+            if subscription_id is None:
+                raise RuntimeError("the Subscription Manager returned no subscription id")
+        except Exception as e:
+            failures = state.get("failures", 0) + 1
+            delay = self.backoff_s(failures)
             with self.metrics_lock:
-                self.kpm_subscribed.add(node_id)
-                self.subscription_state[node_id] = {
-                    "state": "pending", "role": caps["role"], "ran_function_id": func_id,
-                    "report_period_ms": KPM_REPORT_PERIOD_MS, "metrics": metrics,
-                    "signature": caps.get("signature"), "subscribed_at": now,
-                    "failures": state.get("failures", 0)}
-            try:
-                self.load_monitor.bind_function_id(func_id)
-                subscription_id = self.load_monitor.start_cell_report(
-                    node_id, KPM_REPORT_PERIOD_MS, metrics, KPM_GRANULARITY_MS, self.kpm_indication_handler)
-            except Exception as e:
-                failures = state.get("failures", 0) + 1
-                delay = self.backoff_s(failures)
-                with self.metrics_lock:
-                    self.kpm_subscribed.discard(node_id)
-                    self.subscription_state[node_id] = {
-                        "state": "failed", "role": caps["role"], "metrics": metrics,
-                        "signature": caps.get("signature"),
-                        "cause": "{}: {}".format(type(e).__name__, e), "failures": failures,
-                        "retry_at": time.time() + delay}
-                log.error("[KPM] subscribe FAILED for {}: {}: {} - retry in {:.0f}s".format(
-                    node_id, type(e).__name__, e, delay))
-                continue
-            with self.metrics_lock:
-                self.sub_owner[subscription_id] = node_id
-                st = self.subscription_state.get(node_id)
-                if st is not None and st.get("state") == "pending":
-                    st["subscription_id"] = subscription_id
-                early = self.pending_outcomes.pop(subscription_id, None)
-            log.info("[KPM] subscription request for {} accepted by the Subscription Manager: {}".format(
-                node_id, subscription_id))
-            if early is not None:
-                self.on_feed_outcome(subscription_id, *early[:3])
+                self.kpm_subscribed.discard(slot)
+                self.subscription_state[slot] = {
+                    "state": "failed", "role": caps["role"], "style": style, "metrics": metrics,
+                    "signature": caps.get("signature"),
+                    "cause": "{}: {}".format(type(e).__name__, e), "failures": failures,
+                    "retry_at": time.time() + delay}
+            log.error("{} subscribe FAILED for {}: {}: {} - retry in {:.0f}s".format(
+                tag, slot, type(e).__name__, e, delay))
+            return
+        with self.metrics_lock:
+            self.sub_owner[subscription_id] = slot
+            st = self.subscription_state.get(slot)
+            if st is not None and st.get("state") == "pending":
+                st["subscription_id"] = subscription_id
+            early = self.pending_outcomes.pop(subscription_id, None)
+        log.info("{} subscription request for {} accepted by the Subscription Manager: {}".format(
+            tag, slot, subscription_id))
+        if early is not None:
+            self.on_feed_outcome(subscription_id, *early[:3])
 
     def connected_e2_nodes(self):
         return self.e2_nodes()[1]

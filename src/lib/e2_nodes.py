@@ -204,16 +204,28 @@ def check_handover_node(caps_by_name, e2_node_id):
             e2_node_id, caps.get("role"), hint))
 
 
-def kpm_metrics_for(caps, wanted_by_role):
+def kpm_metrics_for(caps, wanted_by_role, style=1):
     wanted = list(wanted_by_role.get(caps.get("role"), []))
+    return kpm_offered(caps, wanted, style)
+
+
+def kpm_offered(caps, wanted, style):
     kpm = caps.get("kpm")
     if not kpm or not wanted:
         return [], []
     styles = kpm.get("report_styles")
     if styles is None:
-        return wanted, []
-    offered = set(styles.get(1, []))
+        return list(wanted), []
+    offered = set(styles.get(style, []))
     return [m for m in wanted if m in offered], [m for m in wanted if m not in offered]
+
+
+def kpm_offers_style(caps, style):
+    kpm = caps.get("kpm")
+    if not kpm:
+        return False
+    styles = kpm.get("report_styles")
+    return styles is not None and style in styles
 
 
 def _aper_length(buf, pos):

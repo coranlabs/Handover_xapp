@@ -14,9 +14,11 @@ Full text: LICENSE (also LICENSES/Apache-2.0.txt)
     src/ho_xapp.py
     src/lib/cell_load_reports.py
     src/lib/e2_nodes.py
+    src/lib/kpm_ue.py
     src/lib/ue_handover_ctrl.py
     src/lib/xapp_core.py
     tests/test_e2_nodes.py
+    tests/test_kpm_ue.py
     tests/test_subscription_outcome.py
     tests/fixtures/*.json
 
