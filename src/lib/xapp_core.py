@@ -79,7 +79,8 @@ class XappCore(object):
         self.submgr_client = subscribe.NewSubscriber(self.submgr_url)
 
         # Initialize subEndPoint with my IP and ports
-        self.callback_endpoint = self.submgr_client.SubscriptionParamsClientEndpoint(self.host_ip, self.rest_port, self.rmr_listen_port)
+        self.callback_host = os.getenv("SUBSCRIPTION_CLIENT_HOST") or self.host_ip.replace("-rmr.", "-http.")
+        self.callback_endpoint = self.submgr_client.SubscriptionParamsClientEndpoint(self.callback_host, self.rest_port, self.rmr_listen_port)
 
         # Create a HTTP server and set the URI handler callbacks
         self.rest_server = ricrest.ThreadedHTTPServer(self.rest_bind_addr, self.rest_port)

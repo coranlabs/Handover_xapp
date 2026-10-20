@@ -53,5 +53,7 @@ RUN cd /opt/ric-plt-xapp-frame-py && git apply ric-plt-xapp-frame-py.patch && \
 WORKDIR /opt/xapp
 COPY src/ /opt/xapp/
 COPY init/config-file.json /opt/xapp/config-file.json
+COPY init/route.rt /opt/route/route.rt
+ENV RMR_SEED_RT=/opt/route/route.rt
 
 CMD ["python3", "-u", "ho_xapp.py"]
